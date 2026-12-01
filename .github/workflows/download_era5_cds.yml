@@ -1,0 +1,97 @@
+name: ERA5 Download (Recent - Official CDS API)
+
+on:
+  workflow_dispatch:
+    inputs:
+      years:
+        description: "年份列表（逗号分隔，例如 2026；适合近期 3-4 个月内最新数据）"
+        required: true
+        default: "2026"
+        type: string
+      months:
+        description: "月份列表（逗号分隔，例如 9,10,11）"
+        required: true
+        default: "9,10,11"
+        type: string
+      dry_run:
+        description: "仅检查 OneDrive 已有文件并列出待下载清单（不请求 CDS）"
+        required: false
+        default: false
+        type: boolean
+  # 若单次 CDS 排队超过 5 小时需自动接力，可临时取消下面注释（全下完后再注释回来）：
+  # schedule:
+  #   - cron: "0 */6 * * *"
+
+# 严格全局并发 = 1，防止触发 CDS "Maximum number queued requests" 限制
+concurrency:
+  group: era5-cds-download
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  download-sequential:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install dependencies (cdsapi & rclone)
+        run: |
+          python -m pip install --upgrade pip
+          pip install "cdsapi>=0.7.0"
+          if ! command -v rclone >/dev/null 2>&1; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq rclone
+          fi
+
+      - name: Configure rclone securely in temp directory
+        env:
+          RCLONE_CONF_CONTENT: ${{ secrets.RCLONE_CONF }}
+        run: |
+          if [ -z "$RCLONE_CONF_CONTENT" ]; then
+            echo "::error::缺少 GitHub Secret: RCLONE_CONF"
+            exit 1
+          fi
+          umask 077
+          printf '%s\n' "$RCLONE_CONF_CONTENT" > "$RUNNER_TEMP/rclone.conf"
+          chmod 600 "$RUNNER_TEMP/rclone.conf"
+
+      - name: Run sequential CDS API download and OneDrive upload
+        env:
+          CDSAPI_URL: "https://cds.climate.copernicus.eu/api"
+          CDSAPI_KEY: ${{ secrets.CDS_API_KEY }}
+          RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
+          ONEDRIVE_TARGET_DIR: ${{ secrets.ONEDRIVE_TARGET_DIR }}
+          INPUT_YEARS: ${{ inputs.years || '2026' }}
+          INPUT_MONTHS: ${{ inputs.months || '9,10,11' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          if [ -z "$ONEDRIVE_TARGET_DIR" ]; then
+            echo "::error::缺少 GitHub Secret: ONEDRIVE_TARGET_DIR"
+            exit 1
+          fi
+          ARGS=(
+            --years "$INPUT_YEARS"
+            --months "$INPUT_MONTHS"
+            --remote-name "onedrive"
+            --max-run-minutes 300
+          )
+          if [ "$INPUT_DRY_RUN" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python download_era5_cds.py "${ARGS[@]}"
+
+      - name: Clean up temporary rclone config
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/rclone.conf"

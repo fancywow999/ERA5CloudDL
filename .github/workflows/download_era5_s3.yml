@@ -1,39 +1,80 @@
-name: Download ERA5 UV to OneDrive
+name: ERA5 Download (Historical - AWS NCAR S3 Fast)
 
 on:
   workflow_dispatch:
     inputs:
+      years:
+        description: "年份列表（逗号分隔，例如 2021,2022,2023,2024,2025；覆盖 1940 至约 3-4 个月前）"
+        required: true
+        default: "2021,2022,2023,2024,2025"
+        type: string
       months:
-        description: "月份列表（逗号分隔）"
-        required: false
+        description: "月份列表（逗号分隔，例如 4,5,6,7,8,9）"
+        required: true
         default: "4,5,6,7,8,9"
         type: string
       dry_run:
-        description: "仅测试 OneDrive 与单日 NCAR S3 连通性（不上传）"
+        description: "仅验证 OneDrive 连通性与单日 S3 切片（不上传）"
         required: false
         default: false
         type: boolean
-  schedule:
-    # 兜底巡检（每 6 小时）；全量 30 个文件到位后 finalize 会自动关闭工作流
-    - cron: "0 */6 * * *"
 
 concurrency:
-  group: era5-uv-download
+  group: era5-s3-download
   cancel-in-progress: false
 
 permissions:
   contents: read
-  actions: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      years_json: ${{ steps.parse.outputs.years_json }}
+      expected_count: ${{ steps.parse.outputs.expected_count }}
+    steps:
+      - name: Validate and build dynamic year matrix
+        id: parse
+        env:
+          INPUT_YEARS: ${{ inputs.years }}
+          INPUT_MONTHS: ${{ inputs.months }}
+        run: |
+          python3 - <<'PY'
+          import json, os
+
+          def parse_ints(raw, lo, hi, label):
+              out = []
+              for tok in raw.split(","):
+                  tok = tok.strip()
+                  if not tok:
+                      continue
+                  if not tok.isdigit():
+                      raise ValueError(f"Invalid {label}: {tok!r}")
+                  val = int(tok)
+                  if not (lo <= val <= hi):
+                      raise ValueError(f"{label} out of range: {val}")
+                  if val not in out:
+                      out.append(val)
+              if not out:
+                  raise ValueError(f"Empty {label}")
+              return sorted(out)
+
+          years = parse_ints(os.environ["INPUT_YEARS"], 1940, 2030, "years")
+          months = parse_ints(os.environ["INPUT_MONTHS"], 1, 12, "months")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
+              fh.write(f"years_json={json.dumps([str(y) for y in years])}\n")
+              fh.write(f"expected_count={len(years) * len(months)}\n")
+          PY
+
   download-by-year:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 180
     strategy:
       fail-fast: false
       max-parallel: 5
       matrix:
-        year: ["2021", "2022", "2023", "2024", "2025"]
+        year: ${{ fromJson(needs.plan.outputs.years_json) }}
 
     steps:
       - name: Checkout repository
@@ -66,13 +107,13 @@ jobs:
           printf '%s\n' "$RCLONE_CONF_CONTENT" > "$RUNNER_TEMP/rclone.conf"
           chmod 600 "$RUNNER_TEMP/rclone.conf"
 
-      - name: Download ${{ matrix.year }} flood-season ERA5 u/v to OneDrive
+      - name: Download ${{ matrix.year }} ERA5 u/v from AWS NCAR S3 to OneDrive
         env:
           RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
           ONEDRIVE_TARGET_DIR: ${{ secrets.ONEDRIVE_TARGET_DIR }}
           TARGET_YEAR: ${{ matrix.year }}
-          INPUT_MONTHS: ${{ inputs.months || '4,5,6,7,8,9' }}
-          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+          INPUT_MONTHS: ${{ inputs.months }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [ -z "$ONEDRIVE_TARGET_DIR" ]; then
             echo "::error::缺少 GitHub Secret: ONEDRIVE_TARGET_DIR"
@@ -95,15 +136,12 @@ jobs:
           rm -f "$RUNNER_TEMP/rclone.conf"
 
   finalize:
-    needs: download-by-year
+    needs: [plan, download-by-year]
     if: always() && inputs.dry_run != true
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
       - name: Install rclone
         run: |
           if ! command -v rclone >/dev/null 2>&1; then
@@ -119,31 +157,21 @@ jobs:
           printf '%s\n' "$RCLONE_CONF_CONTENT" > "$RUNNER_TEMP/rclone.conf"
           chmod 600 "$RUNNER_TEMP/rclone.conf"
 
-      - name: Verify all 30 files on OneDrive and auto-disable if complete
+      - name: Summarize OneDrive archive completeness
         env:
           RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
           ONEDRIVE_TARGET_DIR: ${{ secrets.ONEDRIVE_TARGET_DIR }}
-          GH_TOKEN: ${{ github.token }}
+          EXPECTED_COUNT: ${{ needs.plan.outputs.expected_count }}
         run: |
-          if [ -z "$ONEDRIVE_TARGET_DIR" ]; then
-            echo "::error::缺少 GitHub Secret: ONEDRIVE_TARGET_DIR"
-            exit 1
-          fi
-          COUNT=$(rclone lsf --files-only --min-size 1M --config "$RCLONE_CONFIG" "onedrive:${ONEDRIVE_TARGET_DIR}" | grep -c '^ERA5_uv_202[1-5]0[4-9]\.nc$' || true)
-          echo "Verified valid ERA5 files on OneDrive: $COUNT / 30"
+          COUNT=$(rclone lsf --files-only --min-size 1M --config "$RCLONE_CONFIG" "onedrive:${ONEDRIVE_TARGET_DIR}" | grep -c '^ERA5_uv_[0-9]\{6\}\.nc$' || true)
+          echo "Verified valid ERA5_uv_YYYYMM.nc files in OneDrive target dir: $COUNT (this run expected $EXPECTED_COUNT)"
           {
-            echo "## ERA5 逐小时风场最终核验汇总"
+            echo "## ERA5 历史高速通道（AWS NCAR S3）核验汇总"
             echo ""
-            echo "- **OneDrive 目标路径**：已通过 Secret 配置（脱敏隐藏）"
-            echo "- **已完成有效文件数**：**$COUNT / 30**"
+            echo "- **OneDrive 目标目录**：已通过 Secret 配置（脱敏隐藏）"
+            echo "- **本次目标文件数**：$EXPECTED_COUNT"
+            echo "- **目标目录有效文件总数**：**$COUNT**"
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ "$COUNT" -eq 30 ]; then
-            echo "All 30 ERA5 hourly files are complete! Auto-disabling scheduled workflow..."
-            echo "- **定时巡检状态**：已自动关闭（30/30 全部完成）" >> "$GITHUB_STEP_SUMMARY"
-            gh workflow disable download_era5.yml --repo "$GITHUB_REPOSITORY"
-          else
-            echo "- **定时巡检状态**：保持开启（将在下轮自动补齐缺失文件）" >> "$GITHUB_STEP_SUMMARY"
-          fi
 
       - name: Clean up temporary rclone config
         if: always()

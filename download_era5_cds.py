@@ -141,12 +141,9 @@ def list_remote_files(
     if result.returncode != 0:
         stderr_lower = result.stderr.lower()
         if "directory not found" in stderr_lower or "not found" in stderr_lower:
-            logger.info("远端目录 %s 尚不存在，将在首次上传时自动创建。", remote_spec)
+            logger.info("远端目标目录尚不存在，将在首次上传时自动创建。")
             return {}
-        raise RuntimeError(
-            f"无法列出 OneDrive 目录 {remote_spec} (exit={result.returncode}): "
-            f"{result.stderr.strip()}"
-        )
+        raise RuntimeError(f"无法列出 OneDrive 目标目录 (exit={result.returncode})")
 
     items = json.loads(result.stdout or "[]")
     return {
@@ -182,12 +179,10 @@ def upload_and_verify(
         "--stats",
         "30s",
     )
-    logger.info("开始上传至 OneDrive: %s (%.2f MB)", remote_file_spec, local_size / 1e6)
+    logger.info("开始上传至 OneDrive: %s (%.2f MB)", remote_filename, local_size / 1e6)
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if result.returncode != 0:
-        raise RuntimeError(
-            f"rclone 上传失败 (exit={result.returncode}): {result.stderr.strip()}"
-        )
+        raise RuntimeError(f"rclone 上传 {remote_filename} 失败 (exit={result.returncode})")
 
     # 上传后通过目录列表复核远端文件大小，避免不同 rclone 版本对单文件 lsjson 的差异
     remote_files = list_remote_files(remote_name, remote_dir, rclone_config)
@@ -196,7 +191,7 @@ def upload_and_verify(
         raise RuntimeError(
             f"远端文件大小校验不一致: local={local_size}, remote={remote_size}"
         )
-    logger.info("上传并校验完成: %s", remote_file_spec)
+    logger.info("上传并校验完成: %s", remote_filename)
 
 
 def verify_or_unwrap_netcdf(downloaded_path: Path, work_dir: Path, final_name: str) -> Path:
@@ -400,17 +395,17 @@ def write_github_output(key: str, value: str) -> None:
         fh.write(f"{key}={value}\n")
 
 
-def write_github_summary(stats: RunStats, remote_spec: str) -> None:
-    """如果在 GitHub Actions 中运行，输出清晰的 Markdown 进度汇总。"""
+def write_github_summary(stats: RunStats) -> None:
+    """如果在 GitHub Actions 中运行，输出清晰的 Markdown 进度汇总（不打印敏感路径）。"""
     summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
     if not summary_path:
         return
 
     completed = stats.skipped_existing + stats.succeeded
     lines = [
-        "## ERA5 逐月风场下载进度汇总",
+        "## ERA5 逐月风场下载进度汇总（官方 CDS API 串行版）",
         "",
-        f"- **OneDrive 目标路径**：`{remote_spec}`",
+        "- **OneDrive 目标路径**：已通过 Secret 配置（脱敏隐藏）",
         f"- **总进度**：**{completed} / {stats.total_targets}** 个文件已就绪",
         f"- **本次跳过（已存在）**：{stats.skipped_existing}",
         f"- **本次新下载并上传**：{stats.succeeded}",
@@ -419,9 +414,7 @@ def write_github_summary(stats: RunStats, remote_spec: str) -> None:
         "",
     ]
     if completed == stats.total_targets:
-        lines.append(
-            "> **全部目标文件已下载并校验完成！** 若为完整任务（2021–2025 年 4–9 月），工作流将在下一步自动关闭定时巡检。"
-        )
+        lines.append("> **全部目标文件已下载并校验完成！**")
     if stats.failed:
         lines.append("### 本次失败文件")
         for f in stats.failed:
@@ -491,9 +484,8 @@ def main() -> int:
 
     targets = [(y, m, FILENAME_TEMPLATE.format(year=y, month=m)) for y in years for m in months]
     stats = RunStats(total_targets=len(targets))
-    remote_spec = f"{remote_name}:{remote_dir}"
 
-    logger.info("目标总数: %d 个逐月文件 -> %s", len(targets), remote_spec)
+    logger.info("目标总数: %d 个逐月文件 -> %s:<ONEDRIVE_TARGET_DIR>", len(targets), remote_name)
     existing_files = list_remote_files(remote_name, remote_dir, args.rclone_config)
     logger.info("OneDrive 目标目录当前已有 %d 个文件", len(existing_files))
 
@@ -517,12 +509,10 @@ def main() -> int:
         len(pending),
     )
 
-    is_full_scope = years == DEFAULT_YEARS and months == DEFAULT_MONTHS
-
     if not pending:
         logger.info("所有目标文件均已存在于 OneDrive，无需下载！")
-        write_github_output("all_done", "true" if (is_full_scope and not args.dry_run) else "false")
-        write_github_summary(stats, remote_spec)
+        write_github_output("all_done", "true" if not args.dry_run else "false")
+        write_github_summary(stats)
         return 0
 
     if args.dry_run:
@@ -530,7 +520,7 @@ def main() -> int:
         for _, _, fname in pending:
             logger.info("  - %s", fname)
         write_github_output("all_done", "false")
-        write_github_summary(stats, remote_spec)
+        write_github_summary(stats)
         return 0
 
     cds_key = os.environ.get("CDSAPI_KEY", "").strip()
@@ -574,7 +564,7 @@ def main() -> int:
         except FatalCDSError as exc:
             logger.error("%s", exc)
             stats.failed.append(filename)
-            write_github_summary(stats, remote_spec)
+            write_github_summary(stats)
             return 1
         except Exception as exc:  # noqa: BLE001
             logger.error("处理 %s 失败，继续处理后续月份: %s", filename, exc)
@@ -585,13 +575,12 @@ def main() -> int:
             time.sleep(COOLDOWN_BETWEEN_REQUESTS_SEC)
 
     all_done = (
-        is_full_scope
-        and not stats.failed
+        not stats.failed
         and not stats.deferred
         and (stats.skipped_existing + stats.succeeded) == stats.total_targets
     )
     write_github_output("all_done", "true" if all_done else "false")
-    write_github_summary(stats, remote_spec)
+    write_github_summary(stats)
     logger.info(
         "本轮运行结束：跳过 %d | 新完成 %d | 顺延 %d | 失败 %d",
         stats.skipped_existing,
