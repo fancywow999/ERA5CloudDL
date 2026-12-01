@@ -89,11 +89,19 @@
 
 ## 五、下次复用：3 步快速开跑
 
-### 1. 修改目标 OneDrive 文件夹（如需存到新目录）
+### 1. 开跑前检查：同步 OneDrive Token 与更新目标目录
+由于本仓库为公有仓库且平时不挂定时任务（不把加密凭证写入分支），**若距离上次运行已隔较久（或接近/超过 90 天）**，开跑前先顺手刷新本机 OneDrive 令牌并覆盖同步到 `RCLONE_CONF` Secret（5 秒搞定）：
+```bash
+# 刷新本机 OneDrive 令牌并同步到 GitHub Secret（若本机已过期则先运行 rclone config reconnect onedrive:）
+rclone lsd onedrive:/ >/dev/null && \
+  gh secret set RCLONE_CONF --repo <你的用户名>/ERA5CloudDL < ~/.config/rclone/rclone.conf
+```
+
+若本次需要保存到新的 OneDrive 文件夹，顺手更新 `ONEDRIVE_TARGET_DIR` Secret：
 ```bash
 printf '%s' '/Data/ERA5/你的新目录名' | gh secret set ONEDRIVE_TARGET_DIR --repo <你的用户名>/ERA5CloudDL
 ```
-> 若这次还需要换经纬度范围、气压层或新变量，直接修改对应脚本顶部的常量（或让我帮你改好推送）即可。
+> 若这次还需要换经纬度范围、气压层或新变量，直接修改对应脚本顶部的常量（或直接告诉我按本文档修改推送）即可。
 
 ### 2. 按数据时间段选择对应工作流触发
 
@@ -122,8 +130,3 @@ gh run list --repo <你的用户名>/ERA5CloudDL --limit 5
 # 检查 OneDrive 目录已落盘文件
 rclone ls onedrive:/Data/ERA5/你的新目录名
 ```
-
-> **若 OneDrive Token 超过 90 天未使用失效**：在本机终端执行一次 `rclone lsd onedrive:/` 刷新（或 `rclone config reconnect onedrive:`），再重新更新一次 `RCLONE_CONF` Secret 即可：
-> ```bash
-> gh secret set RCLONE_CONF --repo <你的用户名>/ERA5CloudDL < ~/.config/rclone/rclone.conf
-> ```
