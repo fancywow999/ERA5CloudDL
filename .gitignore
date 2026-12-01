@@ -1,0 +1,22 @@
+# Local secrets (NEVER commit these)
+.cdsapirc
+rclone.conf
+*.env
+.env
+
+# Downloaded datasets
+*.nc
+*.nc4
+*.zip
+*.grib
+tmp/
+data/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# macOS
+.DS_Store
