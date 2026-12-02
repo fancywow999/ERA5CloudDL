@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       years:
-        description: "年份列表（逗号分隔，例如 2021,2022,2023,2024,2025；覆盖 1940 至约 3-4 个月前）"
+        description: "年份列表（逗号分隔，例如 2021,2022,2023,2024,2025）"
         required: true
         default: "2021,2022,2023,2024,2025"
         type: string
@@ -12,6 +12,26 @@ on:
         description: "月份列表（逗号分隔，例如 4,5,6,7,8,9）"
         required: true
         default: "4,5,6,7,8,9"
+        type: string
+      vars:
+        description: "变量列表（可选 u,v,z,t,q,w,r,d,vo）"
+        required: true
+        default: "u,v,z"
+        type: string
+      levels:
+        description: "气压层列表 hPa（逗号分隔）"
+        required: true
+        default: "925,900,875,850,825,800,775,750,700"
+        type: string
+      area:
+        description: "区域范围 N,W,S,E"
+        required: true
+        default: "34,104,21,117"
+        type: string
+      file_prefix:
+        description: "输出文件名前缀（生成 <prefix>_YYYYMM.nc）"
+        required: true
+        default: "ERA5_uvz"
         type: string
       dry_run:
         description: "仅验证 OneDrive 连通性与单日 S3 切片（不上传）"
@@ -38,9 +58,10 @@ jobs:
         env:
           INPUT_YEARS: ${{ inputs.years }}
           INPUT_MONTHS: ${{ inputs.months }}
+          INPUT_PREFIX: ${{ inputs.file_prefix }}
         run: |
           python3 - <<'PY'
-          import json, os
+          import json, os, re
 
           def parse_ints(raw, lo, hi, label):
               out = []
@@ -59,6 +80,10 @@ jobs:
                   raise ValueError(f"Empty {label}")
               return sorted(out)
 
+          prefix = os.environ["INPUT_PREFIX"].strip()
+          if not re.match(r"^[A-Za-z0-9_-]{1,48}$", prefix):
+              raise ValueError(f"Invalid file_prefix: {prefix!r}")
+
           years = parse_ints(os.environ["INPUT_YEARS"], 1940, 2030, "years")
           months = parse_ints(os.environ["INPUT_MONTHS"], 1, 12, "months")
           with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as fh:
@@ -69,7 +94,7 @@ jobs:
   download-by-year:
     needs: plan
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 300
     strategy:
       fail-fast: false
       max-parallel: 5
@@ -107,12 +132,16 @@ jobs:
           printf '%s\n' "$RCLONE_CONF_CONTENT" > "$RUNNER_TEMP/rclone.conf"
           chmod 600 "$RUNNER_TEMP/rclone.conf"
 
-      - name: Download ${{ matrix.year }} ERA5 u/v from AWS NCAR S3 to OneDrive
+      - name: Download ${{ matrix.year }} ERA5 from AWS NCAR S3 to OneDrive
         env:
           RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
           ONEDRIVE_TARGET_DIR: ${{ secrets.ONEDRIVE_TARGET_DIR }}
           TARGET_YEAR: ${{ matrix.year }}
           INPUT_MONTHS: ${{ inputs.months }}
+          INPUT_VARS: ${{ inputs.vars }}
+          INPUT_LEVELS: ${{ inputs.levels }}
+          INPUT_AREA: ${{ inputs.area }}
+          INPUT_PREFIX: ${{ inputs.file_prefix }}
           INPUT_DRY_RUN: ${{ inputs.dry_run }}
         run: |
           if [ -z "$ONEDRIVE_TARGET_DIR" ]; then
@@ -122,8 +151,13 @@ jobs:
           ARGS=(
             --years "$TARGET_YEAR"
             --months "$INPUT_MONTHS"
+            --vars "$INPUT_VARS"
+            --levels "$INPUT_LEVELS"
+            --area "$INPUT_AREA"
+            --file-prefix "$INPUT_PREFIX"
             --remote-name "onedrive"
             --workers 4
+            --max-run-minutes 270
           )
           if [ "$INPUT_DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
@@ -161,14 +195,16 @@ jobs:
         env:
           RCLONE_CONFIG: ${{ runner.temp }}/rclone.conf
           ONEDRIVE_TARGET_DIR: ${{ secrets.ONEDRIVE_TARGET_DIR }}
+          INPUT_PREFIX: ${{ inputs.file_prefix }}
           EXPECTED_COUNT: ${{ needs.plan.outputs.expected_count }}
         run: |
-          COUNT=$(rclone lsf --files-only --min-size 1M --config "$RCLONE_CONFIG" "onedrive:${ONEDRIVE_TARGET_DIR}" | grep -c '^ERA5_uv_[0-9]\{6\}\.nc$' || true)
-          echo "Verified valid ERA5_uv_YYYYMM.nc files in OneDrive target dir: $COUNT (this run expected $EXPECTED_COUNT)"
+          COUNT=$(rclone lsf --files-only --min-size 1M --config "$RCLONE_CONFIG" "onedrive:${ONEDRIVE_TARGET_DIR}" | grep -c "^${INPUT_PREFIX}_[0-9]\{6\}\.nc$" || true)
+          echo "Verified valid ${INPUT_PREFIX}_YYYYMM.nc files in OneDrive target dir: $COUNT (this run expected $EXPECTED_COUNT)"
           {
             echo "## ERA5 历史高速通道（AWS NCAR S3）核验汇总"
             echo ""
             echo "- **OneDrive 目标目录**：已通过 Secret 配置（脱敏隐藏）"
+            echo "- **文件前缀**：\`${INPUT_PREFIX}_YYYYMM.nc\`"
             echo "- **本次目标文件数**：$EXPECTED_COUNT"
             echo "- **目标目录有效文件总数**：**$COUNT**"
           } >> "$GITHUB_STEP_SUMMARY"

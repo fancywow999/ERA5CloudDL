@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """
 基于 AWS Open Data 公开托管的 NSF NCAR ERA5 (https://nsf-ncar-era5.s3.amazonaws.com)
-多进程高速拉取真正逐小时（24 步/天）、0.25°×0.25° 气压层风场 (u, v)，
-对齐新版 CDS NetCDF 维度规范（valid_time, pressure_level, latitude, longitude; u, v），
-按月写出标准 NetCDF4（ERA5_uv_YYYYMM.nc）并自动上传至 OneDrive。
+多进程高速拉取真正逐小时（24 步/天）、0.25°×0.25° 气压层多变量资料（支持 u, v, z, t, q, w, r, d, vo），
+对齐新版 CDS NetCDF 维度规范（valid_time, pressure_level, latitude, longitude），
+按月写出标准 NetCDF4（如 ERA5_uvz_YYYYMM.nc）并自动上传至 OneDrive。
 
 性能优化设计：
 1. 使用 ProcessPoolExecutor（多进程而非多线程），彻底绕开 libhdf5/h5py 进程级全局 C 锁。
 2. 每个子进程用 curl 将单日 NetCDF4 (~1.57 GB) 流式下载到独立临时目录，
-   本地 SSD 毫秒级切片提取 3 层（925/850/700 hPa）× 目标区域（21-34°N, 104-117°E，仅 ~0.8 MB），
+   本地 SSD 毫秒级切片提取目标气压层 × 目标区域，
    随后立即删除原始 1.57 GB 临时文件（4 进程峰值临时盘占约 6.3 GB，安全可控）。
 3. 幂等/断点续传：每次运行通过 rclone 检查 OneDrive，自动跳过已存在且有效的文件。
 """
@@ -33,16 +33,28 @@ from pathlib import Path
 
 import numpy as np
 
-# 默认任务参数（2021-2025 年 4-9 月，925/850/700 hPa，21-34°N, 104-117°E）
+# 默认任务参数
 DEFAULT_YEARS = [2021, 2022, 2023, 2024, 2025]
 DEFAULT_MONTHS = [4, 5, 6, 7, 8, 9]
-TARGET_LEVELS_HPA = [700, 850, 925]
-LAT_MIN, LAT_MAX = 21.0, 34.0
-LON_MIN, LON_MAX = 104.0, 117.0
-FILENAME_TEMPLATE = "ERA5_uv_{year:04d}{month:02d}.nc"
+DEFAULT_LEVELS_HPA = [925, 900, 875, 850, 825, 800, 775, 750, 700]
+DEFAULT_VARS = ["u", "v", "z"]
+DEFAULT_AREA_NWSE = (34.0, 104.0, 21.0, 117.0)  # (North, West, South, East)
+DEFAULT_FILE_PREFIX = "ERA5_uvz"
 
 NCAR_HTTPS_BASE = "https://nsf-ncar-era5.s3.amazonaws.com/e5.oper.an.pl"
-ALLOWED_VAR_CODES = {"128_131_u", "128_132_v"}
+
+# 严格白名单：气压层变量 -> NCAR S3 文件代码、网格后缀与文件内候选变量名
+VAR_CATALOG: dict[str, dict[str, object]] = {
+    "u": {"code": "128_131_u", "grid": "ll025uv", "candidates": ["U", "u", "u_component_of_wind"]},
+    "v": {"code": "128_132_v", "grid": "ll025uv", "candidates": ["V", "v", "v_component_of_wind"]},
+    "z": {"code": "128_129_z", "grid": "ll025sc", "candidates": ["Z", "z", "geopotential"]},
+    "t": {"code": "128_130_t", "grid": "ll025sc", "candidates": ["T", "t", "temperature"]},
+    "q": {"code": "128_133_q", "grid": "ll025sc", "candidates": ["Q", "q", "specific_humidity"]},
+    "w": {"code": "128_135_w", "grid": "ll025sc", "candidates": ["W", "w", "vertical_velocity"]},
+    "r": {"code": "128_157_r", "grid": "ll025sc", "candidates": ["R", "r", "relative_humidity"]},
+    "d": {"code": "128_155_d", "grid": "ll025sc", "candidates": ["D", "d", "divergence"]},
+    "vo": {"code": "128_138_vo", "grid": "ll025sc", "candidates": ["VO", "vo", "vorticity"]},
+}
 
 DEFAULT_REMOTE_NAME = "onedrive"
 DEFAULT_REMOTE_DIR = ""
@@ -54,6 +66,7 @@ HDF5_MAGIC = b"\x89HDF\r\n\x1a\n"
 
 SAFE_REMOTE_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 SAFE_REMOTE_DIR_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,256}$")
+SAFE_FILE_PREFIX_RE = re.compile(r"^[A-Za-z0-9_-]{1,48}$")
 
 
 logging.basicConfig(
@@ -79,7 +92,7 @@ class RunStats:
             self.deferred = []
 
 
-def parse_int_list(raw: str, min_val: int, max_val: int, name: str) -> list[int]:
+def parse_int_list(raw: str, min_val: int, max_val: int, name: str, reverse: bool = False) -> list[int]:
     """将逗号分隔的整数列表解析并严格校验范围。"""
     values: list[int] = []
     for token in raw.split(","):
@@ -95,7 +108,36 @@ def parse_int_list(raw: str, min_val: int, max_val: int, name: str) -> list[int]
             values.append(num)
     if not values:
         raise ValueError(f"{name} 不能为空")
-    return sorted(values)
+    return sorted(values, reverse=reverse)
+
+
+def parse_var_list(raw: str) -> list[str]:
+    """解析并校验气压层变量白名单。"""
+    selected: list[str] = []
+    for token in raw.split(","):
+        v = token.strip().lower()
+        if not v:
+            continue
+        if v not in VAR_CATALOG:
+            raise ValueError(f"不支持的变量 {v!r}，可选: {sorted(VAR_CATALOG)}")
+        if v not in selected:
+            selected.append(v)
+    if not selected:
+        raise ValueError("vars 不能为空")
+    return selected
+
+
+def parse_area(raw: str) -> tuple[float, float, float, float]:
+    """解析 N,W,S,E 经纬度范围（当前支持东经 0~180°E 区域）。"""
+    parts = [p.strip() for p in raw.split(",") if p.strip()]
+    if len(parts) != 4:
+        raise ValueError(f"area 必须为 N,W,S,E 四个数字，收到: {raw!r}")
+    north, west, south, east = (float(x) for x in parts)
+    if not (-90.0 <= south < north <= 90.0):
+        raise ValueError(f"纬度范围非法: south={south}, north={north}")
+    if not (0.0 <= west < east <= 360.0):
+        raise ValueError(f"经度范围非法（NCAR 原始为 0~360°）: west={west}, east={east}")
+    return north, west, south, east
 
 
 def validate_remote_target(remote_name: str, remote_dir: str) -> tuple[str, str]:
@@ -105,7 +147,7 @@ def validate_remote_target(remote_name: str, remote_dir: str) -> tuple[str, str]
 
     normalized_dir = "/" + remote_dir.strip().strip("/")
     if not SAFE_REMOTE_DIR_RE.match(normalized_dir) or ".." in normalized_dir.split("/"):
-        raise ValueError(f"非法的 OneDrive 目标目录: {remote_dir!r}")
+        raise ValueError("非法的 OneDrive 目标目录")
 
     return remote_name, normalized_dir
 
@@ -122,7 +164,7 @@ def build_rclone_cmd(rclone_config: str | None, *args: str) -> list[str]:
 def list_remote_files(
     remote_name: str, remote_dir: str, rclone_config: str | None
 ) -> dict[str, int]:
-    """查询 OneDrive 目标目录下已有文件及其字节大小。"""
+    """查询 OneDrive 目标目录下已有文件及其字节大小（不打印敏感路径）。"""
     remote_spec = f"{remote_name}:{remote_dir}"
     cmd = build_rclone_cmd(rclone_config, "lsjson", "--files-only", remote_spec)
     result = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -132,9 +174,7 @@ def list_remote_files(
         if "directory not found" in stderr_lower or "not found" in stderr_lower:
             logger.info("远端目标目录尚不存在，将在首次上传时自动创建。")
             return {}
-        raise RuntimeError(
-            f"无法列出 OneDrive 目标目录 (exit={result.returncode})"
-        )
+        raise RuntimeError(f"无法列出 OneDrive 目标目录 (exit={result.returncode})")
 
     items = json.loads(result.stdout or "[]")
     return {
@@ -190,13 +230,12 @@ def upload_and_verify(
     logger.info("上传并校验完成: %s", remote_filename)
 
 
-def ncar_daily_https_url(year: int, month: int, day: int, var_code: str) -> str:
+def ncar_daily_https_url(year: int, month: int, day: int, out_var_name: str) -> str:
     """构造严格校验后的 NCAR ERA5 AWS S3 逐日 HTTPS 下载地址。"""
-    if var_code not in ALLOWED_VAR_CODES:
-        raise ValueError(f"非法的变量代码: {var_code!r}")
+    meta = VAR_CATALOG[out_var_name]
     ym = f"{year:04d}{month:02d}"
     ymd = f"{year:04d}{month:02d}{day:02d}"
-    return f"{NCAR_HTTPS_BASE}/{ym}/e5.oper.an.pl.{var_code}.ll025uv.{ymd}00_{ymd}23.nc"
+    return f"{NCAR_HTTPS_BASE}/{ym}/e5.oper.an.pl.{meta['code']}.{meta['grid']}.{ymd}00_{ymd}23.nc"
 
 
 def find_first_present(candidates: list[str], available: set[str], label: str) -> str:
@@ -215,22 +254,24 @@ def make_coord_slice(coord_values: np.ndarray, vmin: float, vmax: float) -> slic
 
 
 def download_and_slice_one_file(
-    year: int, month: int, day: int, var_code: str, out_var_name: str
+    year: int,
+    month: int,
+    day: int,
+    out_var_name: str,
+    target_levels: list[int],
+    area_nwse: tuple[float, float, float, float],
 ) -> tuple[str, int, object, float, float]:
     """
     独立子进程任务：
     1. 使用 curl 将单日 NCAR NetCDF4 (~1.57 GB) 高速流式下载到独立临时目录；
-    2. 在本地 SSD 用 h5netcdf 毫秒级切片提取目标 3 层 × 目标区域（约 0.8 MB）；
-    3. 退出 with 块立即删除原始 1.57 GB 临时文件，仅返回内存中的 0.8 MB DataArray。
+    2. 在本地 SSD 用 h5netcdf 毫秒级切片提取目标气压层 × 目标区域；
+    3. 退出 with 块立即删除原始 1.57 GB 临时文件，仅返回内存中的切片 DataArray。
     """
     import xarray as xr
 
-    url = ncar_daily_https_url(year, month, day, var_code)
-    var_candidates = (
-        ["U", "u", "u_component_of_wind"]
-        if out_var_name == "u"
-        else ["V", "v", "v_component_of_wind"]
-    )
+    north, west, south, east = area_nwse
+    url = ncar_daily_https_url(year, month, day, out_var_name)
+    var_candidates = list(VAR_CATALOG[out_var_name]["candidates"])  # type: ignore[arg-type]
 
     for attempt in range(1, MAX_RETRIES_PER_DAY + 1):
         try:
@@ -277,17 +318,18 @@ def download_and_slice_one_file(
                     lon_dim = find_first_present(["longitude", "lon"], dims_coords, "经度维度")
                     var_name = find_first_present(var_candidates, data_vars, f"变量 {out_var_name}")
 
+                    target_set = set(target_levels)
                     ds_levels = ds[lvl_dim].values
                     selected_levels = [
-                        lv for lv in ds_levels if int(round(float(lv))) in TARGET_LEVELS_HPA
+                        lv for lv in ds_levels if int(round(float(lv))) in target_set
                     ]
-                    if len(selected_levels) != len(TARGET_LEVELS_HPA):
+                    if len(selected_levels) != len(target_set):
                         raise RuntimeError(
-                            f"{url} 气压层不完整: 找到 {selected_levels}"
+                            f"{url} 气压层不完整: 期望 {sorted(target_set)}, 找到 {selected_levels}"
                         )
 
-                    lat_slice = make_coord_slice(ds[lat_dim].values, LAT_MIN, LAT_MAX)
-                    lon_slice = make_coord_slice(ds[lon_dim].values, LON_MIN, LON_MAX)
+                    lat_slice = make_coord_slice(ds[lat_dim].values, south, north)
+                    lon_slice = make_coord_slice(ds[lon_dim].values, west, east)
 
                     da = (
                         ds[var_name]
@@ -315,11 +357,18 @@ def download_and_slice_one_file(
     raise RuntimeError(f"无法获取 {url}")
 
 
-def standardize_to_new_cds(month_ds: object, year: int, month: int) -> object:
+def standardize_to_new_cds(
+    month_ds: object,
+    year: int,
+    month: int,
+    var_names: list[str],
+    target_levels: list[int],
+    area_nwse: tuple[float, float, float, float],
+) -> object:
     """
     统一对齐新版 CDS NetCDF 的维度与坐标规范：
     - 维度顺序：(valid_time, pressure_level, latitude, longitude)
-    - 坐标排序：pressure_level=[925, 850, 700]，latitude=34->21，longitude=104->117
+    - 坐标排序：pressure_level 降序，latitude 降序，longitude 升序
     - 清理 NCAR 附加坐标（如 utc_date）
     """
     dims = set(month_ds.dims)
@@ -350,13 +399,18 @@ def standardize_to_new_cds(month_ds: object, year: int, month: int) -> object:
     month_ds = month_ds.sortby("longitude", ascending=True)
     month_ds = month_ds.transpose("valid_time", "pressure_level", "latitude", "longitude")
 
+    north, west, south, east = area_nwse
     month_ds.attrs.update(
         {
-            "title": f"ERA5 hourly pressure-level u/v wind ({year:04d}-{month:02d})",
+            "title": f"ERA5 hourly pressure-level {','.join(var_names)} ({year:04d}-{month:02d})",
             "source": "NSF NCAR Research Data Archive ERA5 on AWS Open Data (s3://nsf-ncar-era5)",
-            "area": "21-34N, 104-117E",
-            "pressure_levels_hPa": "925, 850, 700",
-            "conventions_note": "Standardized to new CDS ERA5 NetCDF schema (valid_time, pressure_level, latitude, longitude; u, v)",
+            "area": f"{south:g}-{north:g}N, {west:g}-{east:g}E",
+            "pressure_levels_hPa": ", ".join(str(lv) for lv in sorted(target_levels, reverse=True)),
+            "conventions_note": (
+                "Standardized to new CDS ERA5 NetCDF schema "
+                "(valid_time, pressure_level, latitude, longitude); "
+                "z is native ERA5 geopotential (m**2 s**-2, divide by 9.80665 for gpm)"
+            ),
         }
     )
     return month_ds
@@ -366,6 +420,9 @@ def process_month(
     year: int,
     month: int,
     filename: str,
+    var_names: list[str],
+    target_levels: list[int],
+    area_nwse: tuple[float, float, float, float],
     remote_name: str,
     remote_dir: str,
     rclone_config: str | None,
@@ -378,43 +435,47 @@ def process_month(
     expected_steps = days_in_month * 24
 
     t0 = time.monotonic()
+    total_cnt = days_in_month * len(var_names)
     logger.info(
-        "[%04d-%02d] 启动 %d 进程并发拉取 %d 天逐小时 u/v（共 %d 个日文件）...",
+        "[%04d-%02d] 启动 %d 进程并发拉取 %d 天 × %d 变量 (%s) × %d 层（共 %d 个日文件）...",
         year,
         month,
         workers,
         days_in_month,
-        days_in_month * 2,
+        len(var_names),
+        ",".join(var_names),
+        len(target_levels),
+        total_cnt,
     )
 
-    daily_u: dict[int, object] = {}
-    daily_v: dict[int, object] = {}
+    daily_by_var: dict[str, dict[int, object]] = {v: {} for v in var_names}
     dl_times: list[float] = []
     sl_times: list[float] = []
 
     mp_ctx = multiprocessing.get_context("spawn")
     with ProcessPoolExecutor(max_workers=workers, mp_context=mp_ctx) as pool:
-        futures = []
-        for d in range(1, days_in_month + 1):
-            futures.append(
-                pool.submit(download_and_slice_one_file, year, month, d, "128_131_u", "u")
+        futures = [
+            pool.submit(
+                download_and_slice_one_file,
+                year,
+                month,
+                d,
+                v,
+                target_levels,
+                area_nwse,
             )
-            futures.append(
-                pool.submit(download_and_slice_one_file, year, month, d, "128_132_v", "v")
-            )
+            for d in range(1, days_in_month + 1)
+            for v in var_names
+        ]
 
         done_cnt = 0
-        total_cnt = len(futures)
         for fut in as_completed(futures):
             var_key, d_num, da, dl_sec, sl_sec = fut.result()
             dl_times.append(dl_sec)
             sl_times.append(sl_sec)
-            if var_key == "u":
-                daily_u[d_num] = da
-            else:
-                daily_v[d_num] = da
+            daily_by_var[var_key][d_num] = da
             done_cnt += 1
-            if done_cnt % 20 == 0 or done_cnt == total_cnt:
+            if done_cnt % 30 == 0 or done_cnt == total_cnt:
                 logger.info(
                     "[%04d-%02d] 进度 %d/%d（单文件均值：下载 %.1fs，本地切片 %.1fs）",
                     year,
@@ -426,7 +487,7 @@ def process_month(
                 )
 
     ordered = [
-        xr.Dataset({"u": daily_u[d], "v": daily_v[d]})
+        xr.Dataset({v: daily_by_var[v][d] for v in var_names})
         for d in range(1, days_in_month + 1)
     ]
     t_dim = find_first_present(["time", "valid_time"], set(ordered[0].dims), "时间维度")
@@ -438,7 +499,7 @@ def process_month(
             f"{filename} 时间步数异常: 期望 {expected_steps}（逐小时），实际 {actual_steps}"
         )
 
-    month_ds = standardize_to_new_cds(month_ds, year, month)
+    month_ds = standardize_to_new_cds(month_ds, year, month, var_names, target_levels, area_nwse)
     elapsed = time.monotonic() - t0
     logger.info(
         "[%04d-%02d] 拼接与标准化完成！总耗时 %.1f 秒，形状: %s，气压层: %s",
@@ -455,10 +516,7 @@ def process_month(
         if not str(local_nc).startswith(str(work_dir) + os.sep):
             raise ValueError("临时文件路径越界")
 
-        encoding = {
-            "u": {"zlib": True, "complevel": 2},
-            "v": {"zlib": True, "complevel": 2},
-        }
+        encoding = {v: {"zlib": True, "complevel": 2} for v in var_names}
         month_ds.to_netcdf(local_nc, engine="netcdf4", encoding=encoding)
         upload_and_verify(
             local_file=local_nc,
@@ -476,7 +534,7 @@ def write_github_summary(stats: RunStats) -> None:
 
     completed = stats.skipped_existing + stats.succeeded
     lines = [
-        "## ERA5 逐小时风场云端下载进度汇总（NSF NCAR AWS S3 多进程高速版）",
+        "## ERA5 逐小时气压层资料云端下载进度汇总（NSF NCAR AWS S3 多进程版）",
         "",
         f"- **本子任务进度**：**{completed} / {stats.total_targets}** 个文件已就绪",
         f"- **跳过（已存在）**：{stats.skipped_existing}",
@@ -495,7 +553,7 @@ def write_github_summary(stats: RunStats) -> None:
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="基于 AWS Open Data NSF NCAR ERA5 多进程高速拉取逐小时 u/v 风场并上传 OneDrive"
+        description="基于 AWS Open Data NSF NCAR ERA5 多进程高速拉取逐小时气压层资料并上传 OneDrive"
     )
     parser.add_argument(
         "--years",
@@ -506,6 +564,26 @@ def parse_args() -> argparse.Namespace:
         "--months",
         default=",".join(str(m) for m in DEFAULT_MONTHS),
         help="逗号分隔月份，默认 4,5,6,7,8,9",
+    )
+    parser.add_argument(
+        "--vars",
+        default=",".join(DEFAULT_VARS),
+        help="逗号分隔气压层变量（可选 u,v,z,t,q,w,r,d,vo），默认 u,v,z",
+    )
+    parser.add_argument(
+        "--levels",
+        default=",".join(str(lv) for lv in DEFAULT_LEVELS_HPA),
+        help="逗号分隔气压层 (hPa)，默认 925,900,875,850,825,800,775,750,700",
+    )
+    parser.add_argument(
+        "--area",
+        default=",".join(f"{x:g}" for x in DEFAULT_AREA_NWSE),
+        help="区域范围 N,W,S,E，默认 34,104,21,117",
+    )
+    parser.add_argument(
+        "--file-prefix",
+        default=DEFAULT_FILE_PREFIX,
+        help="输出文件前缀（生成 <prefix>_YYYYMM.nc），默认 ERA5_uvz",
     )
     parser.add_argument(
         "--remote-name",
@@ -531,13 +609,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--max-run-minutes",
         type=int,
-        default=160,
-        help="软时间上限（分钟），默认 160",
+        default=270,
+        help="软时间上限（分钟），默认 270（预留缓冲低于 300 分钟硬超时）",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
-        help="仅测试 OneDrive 连通性与单日多进程本地切片速度，不上传",
+        help="仅测试 OneDrive 连通性与单日多进程本地切片，不上传",
     )
     return parser.parse_args()
 
@@ -546,6 +624,14 @@ def main() -> int:
     args = parse_args()
     years = parse_int_list(args.years, 1940, 2030, "years")
     months = parse_int_list(args.months, 1, 12, "months")
+    var_names = parse_var_list(args.vars)
+    target_levels = parse_int_list(args.levels, 1, 1000, "levels", reverse=True)
+    area_nwse = parse_area(args.area)
+
+    file_prefix = args.file_prefix.strip()
+    if not SAFE_FILE_PREFIX_RE.match(file_prefix):
+        raise ValueError(f"非法的文件名前缀: {file_prefix!r}")
+
     if not args.remote_dir:
         raise ValueError("必须通过 --remote-dir 或环境变量 ONEDRIVE_TARGET_DIR 指定 OneDrive 目标目录")
     remote_name, remote_dir = validate_remote_target(args.remote_name, args.remote_dir)
@@ -555,10 +641,17 @@ def main() -> int:
     if not (10 <= args.max_run_minutes <= 340):
         raise ValueError("--max-run-minutes 必须在 10 到 340 之间")
 
-    targets = [(y, m, FILENAME_TEMPLATE.format(year=y, month=m)) for y in years for m in months]
+    targets = [(y, m, f"{file_prefix}_{y:04d}{m:02d}.nc") for y in years for m in months]
     stats = RunStats(total_targets=len(targets))
 
-    logger.info("目标总数: %d 个逐月文件 -> %s:<ONEDRIVE_TARGET_DIR>", len(targets), remote_name)
+    logger.info(
+        "目标总数: %d 个逐月文件 (%s, %d层, area=%s) -> %s:<ONEDRIVE_TARGET_DIR>",
+        len(targets),
+        ",".join(var_names),
+        len(target_levels),
+        area_nwse,
+        remote_name,
+    )
     existing_files = list_remote_files(remote_name, remote_dir, args.rclone_config)
     logger.info("OneDrive 目标目录当前已有 %d 个文件", len(existing_files))
 
@@ -579,20 +672,21 @@ def main() -> int:
     if args.dry_run:
         import xarray as xr
 
-        _, _, u_da, u_dl, u_sl = download_and_slice_one_file(2025, 9, 1, "128_131_u", "u")
-        _, _, v_da, v_dl, v_sl = download_and_slice_one_file(2025, 9, 1, "128_132_v", "v")
-        sample = standardize_to_new_cds(xr.Dataset({"u": u_da, "v": v_da}), 2025, 9)
-        logger.info(
-            "[DRY-RUN] 单日测试完成！u(下载 %.1fs/切片 %.1fs) v(下载 %.1fs/切片 %.1fs)",
-            u_dl,
-            u_sl,
-            v_dl,
-            v_sl,
+        sample_year, sample_month = pending[0][0], pending[0][1]
+        data_map: dict[str, object] = {}
+        for v in var_names:
+            _, _, da, dl_s, sl_s = download_and_slice_one_file(
+                sample_year, sample_month, 1, v, target_levels, area_nwse
+            )
+            data_map[v] = da
+            logger.info("[DRY-RUN] %04d-%02d-01 %s: 下载 %.1fs / 切片 %.1fs", sample_year, sample_month, v, dl_s, sl_s)
+        sample = standardize_to_new_cds(
+            xr.Dataset(data_map), sample_year, sample_month, var_names, target_levels, area_nwse
         )
         logger.info(
-            "[DRY-RUN] 标准化后维度: %s, 坐标: %s, pressure_level=%s",
+            "[DRY-RUN] 标准化后维度: %s, 变量: %s, pressure_level=%s",
             dict(sample.sizes),
-            list(sample.coords),
+            list(sample.data_vars),
             [int(x) for x in sample["pressure_level"].values],
         )
         write_github_summary(stats)
@@ -618,6 +712,9 @@ def main() -> int:
                 year=year,
                 month=month,
                 filename=filename,
+                var_names=var_names,
+                target_levels=target_levels,
+                area_nwse=area_nwse,
                 remote_name=remote_name,
                 remote_dir=remote_dir,
                 rclone_config=args.rclone_config,
